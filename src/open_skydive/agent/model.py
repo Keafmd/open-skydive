@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import random
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, fields
@@ -10,6 +11,7 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -129,6 +131,40 @@ class ModelReply:
         )
 
 
+def normalize_deepseek_reply(text: str) -> str:
+    """Recover only the two observed DSML parameter pairs, never a partial batch."""
+    source = text.strip()
+    if source.endswith("</br>"):
+        return source.removesuffix("</br>").rstrip()
+    if not source.startswith("[") or not source.endswith("</｜｜DSML｜｜ calls>"):
+        return text
+    decoder = json.JSONDecoder()
+    try:
+        first, end = decoder.raw_decode(source)
+        separator = re.match(
+            r'</｜｜DSML｜｜ parameter>\s*<｜｜DSML｜｜ parameter name="(actions|remove)" string="false">\s*',
+            source[end:].lstrip(),
+        )
+        if not separator:
+            return text
+        rest = source[end:].lstrip()[separator.end():]
+        second, end = decoder.raw_decode(rest)
+    except json.JSONDecodeError:
+        return text
+    if not isinstance(first, list) or not isinstance(second, list) or not first:
+        return text
+    if not re.fullmatch(
+        r"\s*</｜｜DSML｜｜ parameter>\s*</｜｜DSML｜｜ invoke>\s*</｜｜DSML｜｜ calls>",
+        rest[end:],
+    ):
+        return text
+    if separator[1] == "actions":
+        document = {"kind": "submit", "plan": first, "actions": second}
+    else:
+        document = {"kind": "edit", "set": first, "remove": second}
+    return json.dumps(document, ensure_ascii=False)
+
+
 class Model:
     def __init__(
         self,
@@ -159,6 +195,17 @@ class Model:
     async def complete(
         self, items: list[dict], purpose: Purpose, on_text: TextHandler | None = None
     ) -> ModelReply:
+        if (
+            urlsplit(self._url).hostname == "api.deepseek.com"
+            and purpose in (Purpose.TURN, Purpose.RECONCILE)
+            and items and items[0].get("role") == "system"
+            and isinstance(items[0].get("content"), str)
+        ):
+            instruction = (
+                '\nReturn exactly one JSON object with a "kind" field. '
+                'Use plain JSON only. Never emit DSML, XML, HTML, or tool-call tags.'
+            )
+            items = [{**items[0], "content": items[0]["content"] + instruction}, *items[1:]]
         request = ModelRequest(
             model=self._model,
             input=items,
@@ -347,8 +394,11 @@ class Model:
         if type(tokens) is not int or tokens <= 0:
             logger.warning("No valid input token count. Cannot check history size.")
             tokens = None
+        text = self._read_text(messages[0])
+        if urlsplit(self._url).hostname == "api.deepseek.com":
+            text = normalize_deepseek_reply(text)
         return ModelReply(
-            self._read_text(messages[0]),
+            text,
             reasoning,
             tokens,
             read_count(usage, "input_tokens_details", "cached_tokens"),

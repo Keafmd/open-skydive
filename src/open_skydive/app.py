@@ -208,7 +208,8 @@ class App(QObject):
         self._mac.place(self._panel.input_window, self._panel.notices_window)
         self._panel.show()
         self._tray.show()
-        threading.Thread(target=self._run_dexter_check, name="dexter-check", daemon=True).start()
+        if self._settings.dexter_address is not None:
+            threading.Thread(target=self._run_dexter_check, name="dexter-check", daemon=True).start()
         try:
             missing = self._mac.request_permissions() + self._microphone.request_permission()
             if missing:
@@ -797,6 +798,15 @@ def main() -> None:
     mac = Mac()
     address = settings.dexter_address
     prompt = load_prompt()
+    if address is None:
+        prompt += (
+            "\nCoordinate-only session: Dexter is disabled throughout. Never use the "
+            "pointer tool, including in edits or confirmed actions. Use screenshot pixels "
+            "from the top left, not normalized coordinates or Retina device pixels. "
+            "Aim for the center of the visible control. If uncertain, use look to inspect "
+            "the area first. After a layout change, verify the next screenshot before "
+            "choosing another target. Preserve all confirmation requirements.\n"
+        )
     schema = reply_schema()
 
     def make_task(record: TaskRecord) -> Task:
